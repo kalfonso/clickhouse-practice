@@ -1,0 +1,180 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: clickhouse
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus-operated.monitoring.svc.cluster.local:9090
+        isDefault: true
+        editable: true
+      - name: ClickHouse-System-Logs
+        type: grafana-clickhouse-datasource
+        access: proxy
+        jsonData:
+          defaultDatabase: system
+          port: 9000
+          server: clickhouse-prod-cluster.clickhouse.svc.cluster.local
+          username: default
+          protocol: native
+          tlsSkipVerify: true
+        secureJsonData:
+          password: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-providers
+  namespace: clickhouse
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: clickhouse-ops
+        orgId: 1
+        folder: ClickHouse Production Ops
+        type: file
+        disableDeletion: false
+        editable: true
+        options:
+          path: /var/lib/grafana/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-clickhouse-ops-dashboard
+  namespace: clickhouse
+data:
+  clickhouse-ops.json: |
+    {
+      "uid": "ch-prod-ops",
+      "title": "ClickHouse Cluster Health & Query Latency",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "15s",
+      "panels": [
+        {
+          "id": 1,
+          "title": "Max Parts Per Partition",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "targets": [
+            {
+              "expr": "ClickHouseAsyncMetrics_MaxPartCountForPartition",
+              "legendFormat": "{{pod}}"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "title": "Replica Max Absolute Delay (sec)",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "targets": [
+            {
+              "expr": "ClickHouseAsyncMetrics_ReplicasMaxAbsoluteDelay",
+              "legendFormat": "{{pod}}"
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "title": "Active Background Merges",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "targets": [
+            {
+              "expr": "ClickHouseMetrics_Merge",
+              "legendFormat": "{{pod}}"
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "title": "Top Heavy Query Patterns (system.query_log)",
+          "type": "table",
+          "gridPos": { "h": 10, "w": 24, "x": 0, "y": 8 },
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ClickHouse-System-Logs" },
+          "targets": [
+            {
+              "rawSql": "SELECT normalized_query_hash, count() AS executions, round(quantile(0.99)(query_duration_ms), 1) AS p99_ms, formatReadableSize(max(memory_usage)) AS peak_ram, any(query) AS sample_query FROM system.query_log WHERE type = 'QueryFinish' AND event_time >= now() - INTERVAL 1 HOUR GROUP BY normalized_query_hash ORDER BY p99_ms DESC LIMIT 15",
+              "format": 1
+            }
+          ]
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clickhouse-grafana
+  namespace: clickhouse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: clickhouse-grafana
+  template:
+    metadata:
+      labels:
+        app: clickhouse-grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.2.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: GF_INSTALL_PLUGINS
+              value: "grafana-clickhouse-datasource"
+            - name: GF_SECURITY_ADMIN_USER
+              value: "admin"
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              value: "admin"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: dashboard-providers
+              mountPath: /etc/grafana/provisioning/dashboards
+            - name: dashboards
+              mountPath: /var/lib/grafana/dashboards
+      volumes:
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: dashboard-providers
+          configMap:
+            name: grafana-dashboard-providers
+        - name: dashboards
+          configMap:
+            name: grafana-clickhouse-ops-dashboard
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse-grafana
+  namespace: clickhouse
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+  selector:
+    app: clickhouse-grafana

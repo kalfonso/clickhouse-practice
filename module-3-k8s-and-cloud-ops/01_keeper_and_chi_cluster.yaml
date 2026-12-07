@@ -1,0 +1,149 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse-keeper
+  namespace: clickhouse
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: client
+      port: 9181
+    - name: raft
+      port: 9234
+  selector:
+    app: clickhouse-keeper
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: clickhouse-keeper
+  namespace: clickhouse
+spec:
+  serviceName: clickhouse-keeper
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: clickhouse-keeper
+  template:
+    metadata:
+      labels:
+        app: clickhouse-keeper
+    spec:
+      containers:
+        - name: keeper
+          image: clickhouse/clickhouse-keeper:24.8
+          ports:
+            - containerPort: 9181
+            - containerPort: 9234
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - bash
+            - -c
+            - |
+              SERVER_ID=$(( ${POD_NAME##*-} + 1 ))
+              cat <<EOF > /etc/clickhouse-keeper/keeper_config.xml
+              <clickhouse>
+                <logger><level>information</level><console>1</console></logger>
+                <listen_host>0.0.0.0</listen_host>
+                <keeper_server>
+                  <tcp_port>9181</tcp_port>
+                  <server_id>${SERVER_ID}</server_id>
+                  <log_storage_path>/var/lib/clickhouse-keeper/coordination/log</log_storage_path>
+                  <snapshot_storage_path>/var/lib/clickhouse-keeper/coordination/snapshots</snapshot_storage_path>
+                  <coordination_settings>
+                    <operation_timeout_ms>10000</operation_timeout_ms>
+                    <session_timeout_ms>30000</session_timeout_ms>
+                    <raft_logs_level>warning</raft_logs_level>
+                  </coordination_settings>
+                  <raft_configuration>
+                    <server><id>1</id><hostname>clickhouse-keeper-0.clickhouse-keeper.clickhouse.svc.cluster.local</hostname><port>9234</port></server>
+                    <server><id>2</id><hostname>clickhouse-keeper-1.clickhouse-keeper.clickhouse.svc.cluster.local</hostname><port>9234</port></server>
+                    <server><id>3</id><hostname>clickhouse-keeper-2.clickhouse-keeper.clickhouse.svc.cluster.local</hostname><port>9234</port></server>
+                  </raft_configuration>
+                </keeper_server>
+              </clickhouse>
+              EOF
+              exec clickhouse-keeper --config-file=/etc/clickhouse-keeper/keeper_config.xml
+          volumeMounts:
+            - name: keeper-data
+              mountPath: /var/lib/clickhouse-keeper
+  volumeClaimTemplates:
+    - metadata:
+        name: keeper-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseInstallation"
+metadata:
+  name: "prod-cluster"
+  namespace: "clickhouse"
+spec:
+  configuration:
+    zookeeper:
+      nodes:
+        - host: clickhouse-keeper-0.clickhouse-keeper.clickhouse.svc.cluster.local
+          port: 9181
+        - host: clickhouse-keeper-1.clickhouse-keeper.clickhouse.svc.cluster.local
+          port: 9181
+        - host: clickhouse-keeper-2.clickhouse-keeper.clickhouse.svc.cluster.local
+          port: 9181
+    settings:
+      max_server_memory_usage_to_ram_ratio: 0.8
+      prometheus/endpoint: /metrics
+      prometheus/port: 9363
+      prometheus/metrics: true
+      prometheus/events: true
+      prometheus/asynchronous_metrics: true
+    profiles:
+      default/max_memory_usage: 4000000000
+      default/max_bytes_before_external_group_by: 2000000000
+      default/max_bytes_before_external_sort: 2000000000
+      default/async_insert: 1
+      default/wait_for_async_insert: 1
+    clusters:
+      - name: "main"
+        layout:
+          shardsCount: 2
+          replicasCount: 2
+  defaults:
+    templates:
+      podTemplate: clickhouse-pod
+      dataVolumeClaimTemplate: data-volume
+  templates:
+    podTemplates:
+      - name: clickhouse-pod
+        spec:
+          containers:
+            - name: clickhouse
+              image: clickhouse/clickhouse-server:24.8
+              resources:
+                requests:
+                  cpu: "1000m"
+                  memory: "4Gi"
+                limits:
+                  cpu: "2000m"
+                  memory: "6Gi"
+    volumeClaimTemplates:
+      - name: data-volume
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 20Gi

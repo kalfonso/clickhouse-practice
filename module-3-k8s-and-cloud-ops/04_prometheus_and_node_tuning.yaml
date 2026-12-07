@@ -1,0 +1,85 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: clickhouse-metrics
+  namespace: clickhouse
+spec:
+  selector:
+    matchLabels:
+      clickhouse.altinity.com/chi: prod-cluster
+  endpoints:
+    - port: metrics
+      interval: 15s
+      path: /metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: clickhouse-production-alerts
+  namespace: clickhouse
+spec:
+  groups:
+    - name: clickhouse.rules
+      rules:
+        - alert: ClickHouseHighPartsPerPartition
+          expr: ClickHouseAsyncMetrics_MaxPartCountForPartition > 300
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High part count per partition on {{ $labels.pod }}"
+            description: "Partition part count exceeded 300 (throttling starts at 1000). Enable async_insert or coarsen partition key."
+        - alert: ClickHouseReplicationDelayHigh
+          expr: ClickHouseAsyncMetrics_ReplicasMaxAbsoluteDelay > 120
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ClickHouse replica lag > 120s on {{ $labels.pod }}"
+            description: "Replica absolute delay exceeded 120s. Check system.replication_queue and Keeper latency."
+        - alert: ClickHouseReadOnlyReplica
+          expr: ClickHouseMetrics_ReadonlyReplica > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ClickHouse replica in read-only mode on {{ $labels.pod }}"
+            description: "Replica lost Keeper session or encountered metadata mismatch."
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: clickhouse-node-tuner
+  namespace: clickhouse
+spec:
+  selector:
+    matchLabels:
+      app: clickhouse-node-tuner
+  template:
+    metadata:
+      labels:
+        app: clickhouse-node-tuner
+    spec:
+      hostPID: true
+      nodeSelector:
+        workload: clickhouse
+      containers:
+        - name: tuner
+          image: busybox:1.36
+          securityContext:
+            privileged: true
+          command:
+            - sh
+            - -c
+            - |
+              echo madvise > /host-sys/kernel/mm/transparent_hugepage/enabled || true
+              echo madvise > /host-sys/kernel/mm/transparent_hugepage/defrag || true
+              sysctl -w kernel.task_delayacct=1 || true
+              sleep infinity
+          volumeMounts:
+            - name: host-sys
+              mountPath: /host-sys
+      volumes:
+        - name: host-sys
+          hostPath:
+            path: /sys
